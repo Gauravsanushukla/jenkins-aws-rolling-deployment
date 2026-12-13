@@ -52,7 +52,7 @@ pipeline {
                 script {
                     // Defensive normalization: guarantee LF endings for Linux execution
                     // even if the repository was ever touched by a Windows editor.
-                    sh "sed -i 's/\\r$//' Jenkinsfile VERSION scripts/*.sh 2>/dev/null || true"
+                    sh '''sed -i 's/\\r$//' Jenkinsfile VERSION scripts/*.sh 2>/dev/null || true'''
                 }
             }
         }
