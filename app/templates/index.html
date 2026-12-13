@@ -1,0 +1,111 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>{{ meta.app_name }} — DevOps Dashboard</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark">&#9679;</span>
+      <div>
+        <h1>{{ meta.app_name }}</h1>
+        <p class="brand-sub">Jenkins-Driven CI/CD &middot; Rolling Deployment on AWS</p>
+      </div>
+    </div>
+    <div class="health-chip {{ 'chip-down' if meta.health_status != 'healthy' else 'chip-up' }}">
+      <span class="pulse"></span>
+      {{ meta.health_status | upper }}
+    </div>
+  </header>
+
+  <main class="wrap">
+    <section class="hero">
+      <p class="eyebrow">Application</p>
+      <h2 class="app-title">{{ meta.app_name }} <span class="version-tag">v{{ meta.app_version }}</span></h2>
+      <p class="lede">
+        Stateless Flask service delivered by Gunicorn inside Docker, deployed
+        progressively by Jenkins across Amazon EC2 instances without downtime.
+      </p>
+    </section>
+
+    <section class="grid">
+      <article class="card">
+        <p class="card-label">Health Status</p>
+        <p class="card-value {{ 'value-down' if meta.health_status != 'healthy' else 'value-up' }}">
+          <span class="dot"></span>{{ meta.health_status | title }}
+        </p>
+        <p class="card-hint">Served by <code>/health</code></p>
+      </article>
+
+      <article class="card">
+        <p class="card-label">Server Hostname</p>
+        <p class="card-value mono">{{ meta.hostname }}</p>
+        <p class="card-hint">Resolved via Python <code>socket</code></p>
+      </article>
+
+      <article class="card">
+        <p class="card-label">Instance Identifier</p>
+        <p class="card-value mono">{{ meta.instance_id }}</p>
+        <p class="card-hint">EC2 instance metadata</p>
+      </article>
+
+      <article class="card">
+        <p class="card-label">Availability Zone</p>
+        <p class="card-value mono">{{ meta.availability_zone }}</p>
+        <p class="card-hint">Region placement of this container</p>
+      </article>
+
+      <article class="card">
+        <p class="card-label">Jenkins Build Number</p>
+        <p class="card-value mono">#{{ meta.build_number }}</p>
+        <p class="card-hint">CI pipeline execution reference</p>
+      </article>
+
+      <article class="card">
+        <p class="card-label">Git Commit SHA</p>
+        <p class="card-value mono sha">{{ meta.git_commit }}</p>
+        <p class="card-hint">Source revision deployed</p>
+      </article>
+    </section>
+
+    <section class="grid meta-grid">
+      <article class="card slim">
+        <p class="card-label">Deployment Strategy</p>
+        <p class="card-value">{{ meta.deployment_strategy }}</p>
+      </article>
+      <article class="card slim">
+        <p class="card-label">Cloud Provider</p>
+        <p class="card-value">{{ meta.cloud_provider }}</p>
+      </article>
+      <article class="card slim">
+        <p class="card-label">Container Runtime</p>
+        <p class="card-value">{{ meta.container_runtime }}</p>
+      </article>
+      <article class="card slim">
+        <p class="card-label">CI/CD Engine</p>
+        <p class="card-value">{{ meta.cicd_engine }}</p>
+      </article>
+    </section>
+
+    <section class="endpoints">
+      <h3>Service Endpoints</h3>
+      <ul>
+        <li><code>GET /</code> — DevOps dashboard (this page)</li>
+        <li><code>GET /health</code> — health probe used by Docker and Jenkins</li>
+        <li><code>GET /version</code> — version and build information</li>
+        <li><code>GET /api/info</code> — full deployment metadata</li>
+      </ul>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <p>{{ meta.app_name }} &middot; Phase 1 &middot; Application, containerization and local testing</p>
+  </footer>
+</body>
+</html>

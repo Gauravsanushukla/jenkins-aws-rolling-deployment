@@ -1,0 +1,17 @@
+# Files never needed inside the runtime image.
+.git
+.gitignore
+.gitkeep
+docs/
+tests/
+scripts/
+infrastructure/
+.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+requirements-dev.txt
+Dockerfile
+.dockerignore
+README.md
