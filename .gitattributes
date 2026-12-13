@@ -1,0 +1,11 @@
+# Normalize text files and force LF where Linux execution requires it.
+* text=auto
+*.sh text eol=lf
+Jenkinsfile text eol=lf
+VERSION text eol=lf
+Dockerfile text eol=lf
+*.md text
+*.py text
+*.html text
+*.css text
+*.txt text
