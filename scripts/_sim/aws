@@ -1,0 +1,164 @@
+#!/usr/bin/env bash
+# Simulation stub for local verification of rolling-deploy.sh and
+# verify-deployment.sh. Never contacts AWS. Behavior is driven by plain
+# files under $RD_SIM (set by the test driver):
+#   probes/<instance>            PRESENT | ABSENT | FAIL
+#   deploy_status_<instance>     Success | Failed
+#   restore_status_<instance>    Success | Failed
+#   target/<instance>            current target-health state (mutated here)
+#   target_mode/<instance>       ok | locked_unhealthy
+# All invocations are appended to $RD_SIM/calls.log for assertions.
+set -u
+
+SIM="${RD_SIM:?RD_SIM must point to the simulation state directory}"
+
+log_call() { printf '%s %s\n' "$*" >>"${SIM}/calls.log"; }
+
+# Extract the value of a --flag from the remaining arguments, regardless of
+# position: value may be attached (--flag=value) or the next argument.
+flag_value() {
+    local want="$1"; shift
+    local arg prev=''
+    for arg in "$@"; do
+        case "$arg" in
+            "${want}=*") printf '%s' "${arg#${want}=}"; return 0 ;;
+        esac
+    done
+    for arg in "$@"; do
+        if [ "$prev" = "$want" ]; then
+            printf '%s' "$arg"
+            return 0
+        fi
+        prev="$arg"
+    done
+    return 1
+}
+
+instance_from_targets() {
+    local raw
+    raw="$(flag_value --targets "$@")" || return 1
+    printf '%s' "${raw##*Values=}"
+}
+
+instance_from_target_id() {
+    local raw
+    raw="$(flag_value --targets "$@")" || return 1
+    printf '%s' "${raw#Id=}" | cut -d, -f1
+}
+
+cmd="$1"; shift
+
+case "$cmd" in
+
+  ssm)
+    sub="$1"; shift
+    case "$sub" in
+
+      send-command)
+        instance="$(instance_from_targets "$@")"
+        log_call "ssm send-command instance=${instance}"
+        if [ -f "${SIM}/probes/${instance}" ] && grep -q '^FAIL$' "${SIM}/probes/${instance}"; then
+            printf 'An error occurred (AccessDenied) when calling the SendCommand operation\n' >&2
+            exit 1
+        fi
+        count_file="${SIM}/cmd_count"
+        n="$(cat "$count_file" 2>/dev/null || echo 0)"
+        n=$((n + 1))
+        printf '%s' "$n" >"$count_file"
+        mkdir -p "${SIM}/probe_cmds"
+        payload="$(flag_value --parameters "$@")"
+        if printf '%s' "$payload" | grep -q 'RD_PRESENT'; then
+            printf 'probe\n' >"${SIM}/mode_of_cmd-${n}"
+        elif printf '%s' "$payload" | grep -q 'RD_MODE=restore'; then
+            printf 'restore\n' >"${SIM}/mode_of_cmd-${n}"
+        else
+            printf 'deploy\n' >"${SIM}/mode_of_cmd-${n}"
+        fi
+        printf 'cmd-%s\n' "$n"
+        ;;
+
+      list-command-invocations)
+        # --command-id cmd-N --instance-id I
+        cid="$(flag_value --command-id "$@")"
+        printf 'inv-%s\n' "$cid"
+        ;;
+
+      get-command-invocation)
+        # --command-invocation-id inv-cmd-N --instance-id I --query Field
+        inv="$(flag_value --command-invocation-id "$@")"
+        instance="$(flag_value --instance-id "$@")"
+        field="$(flag_value --query "$@")"
+        command_id="${inv#inv-}"
+        mode="$(cat "${SIM}/mode_of_${command_id}" 2>/dev/null || printf 'deploy')"
+        if [ "$field" = 'Status' ]; then
+            if [ "$mode" = 'probe' ]; then
+                printf 'Success\n'
+            elif [ "$mode" = 'restore' ]; then
+                cat "${SIM}/restore_status_${instance}"
+            else
+                cat "${SIM}/deploy_status_${instance}"
+            fi
+        elif [ "$field" = 'StandardOutputContent' ]; then
+            if [ "$mode" = 'probe' ]; then
+                if grep -q '^PRESENT$' "${SIM}/probes/${instance}"; then
+                    printf 'RD_PRESENT\n'
+                else
+                    printf 'RD_ABSENT\n'
+                fi
+            else
+                printf '[rolldeploy][sim] simulated payload stdout for mode=%s\n' "$mode"
+            fi
+        else
+            printf '\n'
+        fi
+        ;;
+
+      *) exit 2 ;;
+    esac
+    ;;
+
+  elbv2)
+    sub="$1"; shift
+    case "$sub" in
+
+      describe-target-health)
+        instance="$(instance_from_target_id "$@")"
+        log_call "elbv2 describe-target-health instance=${instance}"
+        cat "${SIM}/target/${instance}"
+        ;;
+
+      register-targets)
+        instance="$(instance_from_target_id "$@")"
+        log_call "elbv2 register-targets instance=${instance}"
+        if grep -q '^locked_unhealthy$' "${SIM}/target_mode/${instance}" 2>/dev/null; then
+            printf 'unhealthy\n' >"${SIM}/target/${instance}"
+        elif grep -q '^forced_unhealthy_once$' "${SIM}/target_mode/${instance}" 2>/dev/null; then
+            # Forced-failure rehearsal: the NEW container reports unhealthy
+            # on its first health poll. Consume the flag so the subsequent
+            # rollback re-register restores a healthy target, exactly as a
+            # real restore of the previous release would.
+            printf 'unhealthy\n' >"${SIM}/target/${instance}"
+            printf 'ok\n' >"${SIM}/target_mode/${instance}"
+        else
+            printf 'healthy\n' >"${SIM}/target/${instance}"
+        fi
+        printf 'register-ok\n'
+        ;;
+
+      deregister-targets)
+        instance="$(instance_from_target_id "$@")"
+        log_call "elbv2 deregister-targets instance=${instance}"
+        printf 'unused\n' >"${SIM}/target/${instance}"
+        printf 'deregister-ok\n'
+        ;;
+
+      describe-load-balancers)
+        printf 'rolldeploy-alb-123456.ap-southeast-2.elb.amazonaws.com\n'
+        ;;
+
+      *) exit 2 ;;
+    esac
+    ;;
+
+  *) exit 2 ;;
+esac

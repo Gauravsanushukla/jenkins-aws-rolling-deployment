@@ -1,265 +1,131 @@
 #!/usr/bin/env bash
-# RollDeploy — remote deployment payload (Phase 2).
-#
-# This script NEVER runs on the Jenkins controller. rolling-deploy.sh ships it
-# to an application server through AWS Systems Manager (AWS-RunShellScript)
-# and executes it with the RD_* environment variables already exported by
-# the SSM command document (see the Python JSON serializer in
-# rolling-deploy.sh).
-#
-# Modes
-#   RD_MODE=deploy    Deploy RD_IMAGE as the new release.
-#   RD_MODE=restore   Redeploy the stored previous release (rollback).
-#
-# Required RD_* variables
-#   RD_REGION          AWS region (also used for ECR login).
-#   RD_REGISTRY        ECR registry host, e.g. 523614425800.dkr.ecr.ap-southeast-2.amazonaws.com
-#   RD_IMAGE           Full image reference to deploy (deploy mode only).
-#   RD_APP_VERSION     Application version label for the new container (deploy mode only).
-#   RD_BUILD_NUMBER    Jenkins build number (deploy mode only).
-#   RD_GIT_COMMIT      Source revision (deploy mode only).
-#   RD_FORCE_UNHEALTHY "true" only when rehearsing rollback via the
-#                      FORCE_DEPLOYMENT_FAILURE pipeline parameter; every
-#                      other value keeps the container healthy.
-#
-# State directory: /var/lib/rolldeploy
-#   previous.image / previous.env   Release running before the last change.
-#   current.image  / current.env   Release running right now.
-# These files make container-level rollback possible without Jenkins
-# keeping any per-server release inventory.
+# Executed by AWS-RunShellScript under a per-host lock. The original container
+# pins its image layers and retains the complete environment and Docker config.
+set -Eeuo pipefail
+name=rolldeploy
+backup="rolldeploy-previous-${RD_BUILD_NUMBER:?}"
+die() { printf '[rolldeploy] %s\n' "$*" >&2; exit 1; }
 
-set -euo pipefail
-
-RD_REGION="${RD_REGION:?RD_REGION is required}"
-RD_REGISTRY="${RD_REGISTRY:?RD_REGISTRY is required}"
-RD_MODE="${RD_MODE:-deploy}"
-RD_FORCE_UNHEALTHY="${RD_FORCE_UNHEALTHY:-false}"
-
-CONTAINER_NAME="rolldeploy"
-APP_PORT="8080"
-STATE_DIR="/var/lib/rolldeploy"
-
-log() { printf '[rolldeploy][%s] %s\n' "$(hostname -s)" "$*"; }
-
-die() { printf '[rolldeploy][%s] FATAL: %s\n' "$(hostname -s)" "$*" >&2; exit 1; }
-
-require_tool() {
-    command -v "$1" >/dev/null 2>&1 || die "required tool '$1' is not installed on this server"
+container_id() {
+    docker ps -aq --no-trunc --filter "name=^/${1}$"
 }
 
-require_tool docker
-require_tool aws
-require_tool curl
+inspect_release() {
+    # Emit only release fields, never the complete Docker environment.
+    python3 - "$name" "$RD_INSTANCE" <<'PY'
+import json
+import subprocess
+import sys
+from urllib.request import urlopen
 
-mkdir -p "$STATE_DIR"
+name, instance = sys.argv[1:]
+container, = json.loads(subprocess.check_output(["docker", "container", "inspect", name]))
+config = container["Config"]
+image_id = subprocess.check_output(["docker", "image", "inspect", "--format", "{{.Id}}",
+                                    config["Image"]], text=True).strip()
+if container["Image"] != image_id:
+    sys.exit("running image ID differs from the local release reference")
+env = dict(item.split("=", 1) for item in config["Env"])
+def endpoint(path):
+    with urlopen("http://127.0.0.1:8080/" + path, timeout=4) as response:
+        if response.status != 200:
+            raise ValueError("unexpected HTTP status on " + path)
+        return json.load(response)
 
-# ---------------------------------------------------------------------------
-# IMDSv2: fetch real instance metadata from the host. The deployment layer
-# supplies nothing AWS-related through environment variables; the container
-# receives the values the host itself reports.
-# ---------------------------------------------------------------------------
-imds() {
-    # Print the requested metadata value; return non-zero on failure so
-    # callers can decide between deploy-path recovery and fatal exit.
-    local path="$1"
-    local token
-    token="$(curl -s -f -X PUT \
-        -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' \
-        'http://169.254.169.254/latest/api/token')" || return 1
-    curl -s -f -H "X-aws-ec2-metadata-token: ${token}" \
-        "http://169.254.169.254/latest/meta-data/${path}" || return 1
+if env.get("FORCE_UNHEALTHY", "false").strip().lower() in {"true", "on", "yes", "1"}:
+    sys.exit("container configured to force unhealthy responses")
+expected = {"version": env["APP_VERSION"], "build_number": env["BUILD_NUMBER"],
+            "git_commit": env["GIT_COMMIT"]}
+health, version, info = endpoint("health"), endpoint("version"), endpoint("api/info")
+if not (container["State"]["Running"] and health["status"] == "healthy"
+        and health["app_name"] == "RollDeploy" and expected.items() <= version.items()
+        and all(expected.values()) and info["instance_id"] == env["INSTANCE_ID"] == instance
+        and info["availability_zone"] == env["AVAILABILITY_ZONE"] and env["AVAILABILITY_ZONE"]):
+    sys.exit("local health, release identity or instance metadata mismatch")
+print(json.dumps(dict(expected, id=container["Id"], image=config["Image"])))
+PY
 }
 
-fetch_host_metadata() {
-    INSTANCE_ID="$(imds instance-id)" || {
-        printf '[rolldeploy][%s] FATAL: unable to read instance-id via IMDSv2\n' "$(hostname -s)" >&2
-        return 1
-    }
-    AVAILABILITY_ZONE="$(imds placement/availability-zone)" || {
-        printf '[rolldeploy][%s] FATAL: unable to read availability zone via IMDSv2\n' "$(hostname -s)" >&2
-        return 1
-    }
-    log "host metadata: instance=${INSTANCE_ID} az=${AVAILABILITY_ZONE}"
-}
-
-# ---------------------------------------------------------------------------
-# ECR authentication using this instance's IAM role. No static credentials
-# exist anywhere in this project.
-# ---------------------------------------------------------------------------
-ecr_login() {
-    log "authenticating to ECR registry ${RD_REGISTRY}"
-    aws ecr get-login-password --region "$RD_REGION" \
-        | docker login --username AWS --password-stdin "$RD_REGISTRY" \
-        >/dev/null || return 1
-}
-
-# ---------------------------------------------------------------------------
-# Container primitives
-# ---------------------------------------------------------------------------
-container_running_image() {
-    # Print the image reference of the running rolldeploy container, or nothing.
-    docker inspect --format '{{.Config.Image}}' "$CONTAINER_NAME" 2>/dev/null || true
-}
-
-container_env_of() {
-    # Print the deployment-relevant environment of a container as KEY=VALUE lines.
-    docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$CONTAINER_NAME" 2>/dev/null \
-        | grep -E '^(APP_VERSION|BUILD_NUMBER|GIT_COMMIT|INSTANCE_ID|AVAILABILITY_ZONE)=' \
-        || true
-}
-
-stop_existing_container() {
-    if docker inspect "$CONTAINER_NAME" >/dev/null 2>&1; then
-        log "stopping existing container ${CONTAINER_NAME}"
-        docker rm -f "$CONTAINER_NAME" >/dev/null
-    fi
-}
-
-start_container() {
-    # $1 image, $2 APP_VERSION, $3 BUILD_NUMBER, $4 GIT_COMMIT,
-    # $5 FORCE_UNHEALTHY value
-    local image="$1" version="$2" build="$3" commit="$4" unhealthy="$5"
-    log "starting container ${CONTAINER_NAME} from ${image}"
-    docker run -d \
-        --name "$CONTAINER_NAME" \
-        --restart unless-stopped \
-        -p "${APP_PORT}:${APP_PORT}" \
-        -e APP_VERSION="$version" \
-        -e BUILD_NUMBER="$build" \
-        -e GIT_COMMIT="$commit" \
-        -e INSTANCE_ID="$INSTANCE_ID" \
-        -e AVAILABILITY_ZONE="$AVAILABILITY_ZONE" \
-        -e FORCE_UNHEALTHY="$unhealthy" \
-        "$image" >/dev/null || return 1
+metadata() {
+    curl -fsS --max-time 5 --noproxy '*' -H "X-aws-ec2-metadata-token: $token" \
+        "http://169.254.169.254/latest/meta-data/$1"
 }
 
 wait_local_health() {
-    local version="$1" build="$2"
-    local i ok
-    ok=0
-    for i in $(seq 1 30); do
-        if curl -sf "http://127.0.0.1:${APP_PORT}/health" >/dev/null 2>&1; then
-            ok=1
-            break
+    local code
+    for ((attempt=1; attempt<=30; attempt++)); do
+        if code=$(curl -s --max-time 3 -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/health) && [[ $code == 200 ]]; then
+            inspect_release
+            return
         fi
         sleep 2
     done
-    [ "$ok" -eq 1 ] || { printf '[rolldeploy][%s] local /health endpoint did not become reachable\n' "$(hostname -s)" >&2; return 1; }
-
-    curl -sf "http://127.0.0.1:${APP_PORT}/health" | grep -F '"status":"healthy"' >/dev/null \
-        || { printf '[rolldeploy][%s] local /health endpoint is not reporting healthy status\n' "$(hostname -s)" >&2; return 1; }
-
-    curl -sf "http://127.0.0.1:${APP_PORT}/version" | grep -F "\"${version}\"" >/dev/null \
-        || { printf '[rolldeploy][%s] /version does not report expected version %s\n' "$(hostname -s)" "$version" >&2; return 1; }
-
-    curl -sf "http://127.0.0.1:${APP_PORT}/version" | grep -F "\"${build}\"" >/dev/null \
-        || { printf '[rolldeploy][%s] /version does not report expected build %s\n' "$(hostname -s)" "$build" >&2; return 1; }
-
-    log "local health verified: healthy, version=${version}, build=${build}"
+    die "local /health did not return HTTP 200 (last HTTP status $code)"
 }
 
-write_current_state() {
-    # $1 image, $2 version, $3 build, $4 commit
-    printf '%s\n' "$1" > "${STATE_DIR}/current.image"
-    {
-        printf 'APP_VERSION=%s\n' "$2"
-        printf 'BUILD_NUMBER=%s\n' "$3"
-        printf 'GIT_COMMIT=%s\n' "$4"
-        printf 'INSTANCE_ID=%s\n' "${INSTANCE_ID:-}"
-        printf 'AVAILABILITY_ZONE=%s\n' "${AVAILABILITY_ZONE:-}"
-    } > "${STATE_DIR}/current.env"
-}
-
-snapshot_previous() {
-    # Snapshot the running release into previous.* before any change is made.
-    local prev_image
-    prev_image="$(container_running_image)"
-    if [ -n "$prev_image" ]; then
-        printf '%s\n' "$prev_image" > "${STATE_DIR}/previous.image"
-        container_env_of > "${STATE_DIR}/previous.env"
-        log "captured previous release image ${prev_image}"
-    else
-        log 'no previously running rolldeploy container detected (initial deployment)'
-    fi
-}
-
-restore_previous_release() {
-    # Roll back to the stored previous release, verifying health afterwards.
-    local prev_image prev_version prev_build prev_commit
-    if [ ! -s "${STATE_DIR}/previous.image" ]; then
-        die 'no previous release recorded on this server; rollback impossible (initial deployment)'
-    fi
-    prev_image="$(cat "${STATE_DIR}/previous.image")"
-    prev_version="$(grep '^APP_VERSION=' "${STATE_DIR}/previous.env" | cut -d= -f2-)"
-    prev_build="$(grep '^BUILD_NUMBER=' "${STATE_DIR}/previous.env" | cut -d= -f2-)"
-    prev_commit="$(grep '^GIT_COMMIT=' "${STATE_DIR}/previous.env" | cut -d= -f2-)"
-    [ -n "$prev_version" ] || prev_version='restored'
-    [ -n "$prev_build" ] || prev_build='restored'
-    [ -n "$prev_commit" ] || prev_commit='restored'
-
-    log "ROLLBACK: restoring previous release ${prev_image} (version=${prev_version} build=${prev_build})"
-    ecr_login
-    docker pull "$prev_image" >/dev/null || die "rollback pull failed for ${prev_image}"
-    stop_existing_container
-    start_container "$prev_image" "$prev_version" "$prev_build" "$prev_commit" 'false'
-    write_current_state "$prev_image" "$prev_version" "$prev_build" "$prev_commit"
-    wait_local_health "$prev_version" "$prev_build"
-    log 'rollback container is healthy on the previous release'
-}
-
-deploy_new_release() {
-    : "${RD_IMAGE:?RD_IMAGE is required in deploy mode}"
-    : "${RD_APP_VERSION:?RD_APP_VERSION is required in deploy mode}"
-    : "${RD_BUILD_NUMBER:?RD_BUILD_NUMBER is required in deploy mode}"
-    : "${RD_GIT_COMMIT:?RD_GIT_COMMIT is required in deploy mode}"
-
-    fetch_host_metadata || return 1
-    snapshot_previous
-    ecr_login || {
-        printf '[rolldeploy][%s] ECR login failed (check instance IAM role and SSM managed instance role)\n' "$(hostname -s)" >&2
-        return 1
-    }
-
-    # Pull the new image BEFORE touching the running container so a pull
-    # failure leaves the current release untouched.
-    docker pull "$RD_IMAGE" >/dev/null || {
-        printf '[rolldeploy][%s] pull failed for %s; existing release untouched\n' "$(hostname -s)" "$RD_IMAGE" >&2
-        return 1
-    }
-
-    stop_existing_container
-    start_container "$RD_IMAGE" "$RD_APP_VERSION" "$RD_BUILD_NUMBER" "$RD_GIT_COMMIT" "$RD_FORCE_UNHEALTHY" \
-        || return 1
-    write_current_state "$RD_IMAGE" "$RD_APP_VERSION" "$RD_BUILD_NUMBER" "$RD_GIT_COMMIT"
-
-    if [ "$RD_FORCE_UNHEALTHY" = 'true' ]; then
-        log 'forced failure rehearsal requested: skipping local health gate for the new container'
-        return 0
-    fi
-
-    # The pipeline parameter only ever marks the NEW container unhealthy.
-    # Any other local-gate failure falls through to main(), which restores
-    # the previous release before reporting failure to SSM.
-    wait_local_health "$RD_APP_VERSION" "$RD_BUILD_NUMBER"
-}
-
-main() {
-    case "$RD_MODE" in
-        deploy)
-            if ! deploy_new_release; then
-                restore_previous_release
-                exit 1
+active=$(container_id "$name")
+case "${RD_MODE:?}" in
+    probe)
+        for tool in docker python3 aws curl flock; do
+            command -v "$tool" >/dev/null || die "required host tool missing: $tool"
+        done
+        if [[ -n $active ]]; then
+            inspect_release
+        else
+            backups=$(docker ps -aq --filter 'name=^/rolldeploy-previous-')
+            [[ -z $backups ]] || die 'active container missing with a retained rollback container; inspect interrupted rollout'
+            echo ABSENT
+        fi
+        ;;
+    prepare)
+        # Isolate the short-lived Docker credential file on each app server.
+        config=$(mktemp -d)
+        export DOCKER_CONFIG="$config"
+        trap 'rm -f -- "$config/config.json"; rmdir -- "$config"' EXIT
+        aws ecr get-login-password --region "$RD_REGION" |
+            docker login --username AWS --password-stdin "$RD_REGISTRY" >/dev/null
+        docker pull "$RD_IMAGE" >/dev/null
+        ;;
+    deploy)
+        [[ ${active:-ABSENT} == "$RD_ORIGINAL" ]] || die 'active container changed since inspection'
+        old=$(container_id "$backup")
+        [[ -z $old ]] || die "backup name already occupied: $backup"
+        token=$(curl -fsS --noproxy '*' --max-time 5 -X PUT -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' \
+            http://169.254.169.254/latest/api/token)
+        instance=$(metadata instance-id)
+        az=$(metadata placement/availability-zone)
+        [[ $instance == "$RD_INSTANCE" && -n $az ]] || die 'unexpected IMDSv2 identity'
+        docker image inspect "$RD_IMAGE" >/dev/null
+        if [[ -n $active ]]; then
+            docker stop "$active" >/dev/null
+            docker rename "$active" "$backup"
+        fi
+        docker run -d --pull=never --name "$name" --restart unless-stopped -p 8080:8080 \
+            -e APP_VERSION="$RD_APP_VERSION" -e BUILD_NUMBER="$RD_BUILD_NUMBER" \
+            -e GIT_COMMIT="$RD_GIT_COMMIT" -e INSTANCE_ID="$instance" \
+            -e AVAILABILITY_ZONE="$az" -e FORCE_UNHEALTHY="$RD_FORCE_UNHEALTHY" \
+            "$RD_IMAGE" >/dev/null
+        wait_local_health
+        ;;
+    restore)
+        [[ $RD_ORIGINAL != ABSENT ]] || die 'initial deployment has no rollback container'
+        if [[ $active != "$RD_ORIGINAL" ]]; then
+            old=$(container_id "$backup")
+            [[ -n $old && $old == "$RD_ORIGINAL" ]] || die 'original rollback container missing or changed'
+            if [[ -n $active ]]; then
+                image=$(docker inspect --format '{{.Config.Image}}' "$active")
+                [[ $image == "$RD_IMAGE" ]] || die 'unexpected active image; refusing replacement'
+                docker rm -f "$active" >/dev/null
             fi
-            ;;
-        restore)
-            fetch_host_metadata
-            restore_previous_release
-            ;;
-        *)
-            die "unknown RD_MODE '${RD_MODE}'"
-            ;;
-    esac
-    log 'deploy-container.sh finished successfully'
-}
-
-main "$@"
+            docker rename "$old" "$name"
+        fi
+        docker start "$RD_ORIGINAL" >/dev/null
+        wait_local_health
+        ;;
+    cleanup)
+        old=$(container_id "$backup")
+        [[ $old == "$RD_ORIGINAL" && -n $active && $active != "$old" ]] || die 'backup identity changed'
+        docker rm "$old" >/dev/null
+        ;;
+    *) die "unknown deployment action: $RD_MODE" ;;
+esac

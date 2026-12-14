@@ -8,8 +8,7 @@ update, and an automatic rollback. It is written for a viva: each claim maps
 to a concrete file and command you can point to.
 
 Phase 2 adds no AWS resources and runs no deployments from the development
-machine. Every AWS interaction happens from the Jenkins EC2 instance
-(`i-0b354aad283b914f7`) using its instance IAM role.
+machine. Jenkins uses its EC2 role for ECR publishing, SSM and ALB APIs. Each application server uses its own role to pull from ECR.
 
 ---
 
@@ -19,8 +18,9 @@ machine. Every AWS interaction happens from the Jenkins EC2 instance
 |---|---|---|
 | `Jenkinsfile` | Jenkins controller/agent | Declarative pipeline: tests, build, smoke test, push, deploy, verify |
 | `VERSION` | repository | Single source of truth for the release version (read by the pipeline) |
-| `scripts/deploy-container.sh` | Application servers, via SSM | Remote payload: ECR login, pull, stop, run, local health gate, rollback, state snapshot |
+| `scripts/deploy-container.sh` | Application servers, via SSM | Remote payload: ECR login, pull, stop, run, local health gate, per-node verification and original-container restore |
 | `scripts/rolling-deploy.sh` | Jenkins host | Orchestrator: initial vs rolling deployment, SSM execution, ALB target handling, automatic rollback |
+| `scripts/rollout.py` | Jenkins host | SSM payload generation, polling, deployment decisions and rollback |
 | `scripts/verify-deployment.sh` | Jenkins host | Final independent gate: target health, ALB endpoint content checks |
 | `docs/phase-2-jenkins.md` | — | This document |
 | `.gitattributes` | repository | Forces LF line endings for `*.sh`, `Jenkinsfile`, `VERSION`, `Dockerfile` |
@@ -66,9 +66,7 @@ The ECR repository uses immutable tags, meaning the same tag can never be
 pushed twice. Every pipeline run therefore constructs
 `<version>-b<build>-<commit>-<utc timestamp>`; for example
 `2.0.0-b14-9f2c1a7-20260601T101530Z` style (the actual pattern is
-`2.0.0-b14-9f2c1a7-20260601101530`). Collisions are impossible, and the
-unique tag doubles as the deployment's identity in `/api/info` outputs and
-rollback state files.
+`2.0.0-b14-9f2c1a7-20260601101530`). The Docker image reference identifies the artifact. The application exposes version, build and commit through HTTP.
 
 ### Concurrency safety
 
@@ -80,10 +78,9 @@ running deployment for the same two application servers.
 
 A boolean pipeline parameter, default `false`. When checked, the pipeline
 sets `DEPLOY_FORCE_FAILURE=true`, and only the remote deployment of the NEW
-container receives `FORCE_UNHEALTHY=true`. Restores always run with
-`FORCE_UNHEALTHY=false`. This lets an examiner watch a real rolling
+container receives `FORCE_UNHEALTHY=true`. Preflight rejects an unhealthy baseline. Rollback restarts the original healthy container with its original environment. This lets an examiner watch a real rolling
 deployment fail and roll back, after a known-good initial deployment,
-without breaking anything permanently.
+with SSM command output visible in the build log.
 
 ---
 
@@ -107,7 +104,7 @@ execution later.
 These values are echoed as a block for the console log, which is what an
 examiner reads during the run.
 
-### Stage 4 — Run pytest suite
+### Stage 3 — Run pytest suite
 
 The suite runs inside a throwaway `python:3.12-slim` container with the
 workspace bind-mounted at `/workspace`:
@@ -119,11 +116,10 @@ docker run --rm -v "$PWD":/workspace -w /workspace \
 ```
 
 This keeps the Jenkins host's Python untouched, guarantees a Python 3.12
-interpreter regardless of host Python, and reproduces exactly the 14-test
-Phase 1 suite (`tests/test_app.py`). A failing test aborts the pipeline
+interpreter regardless of host Python, and runs the 14 application tests plus the offline deployment regression suite. A failing test aborts the pipeline
 before any image is built, which is the quality gate.
 
-### Stage 5 — Build Docker image
+### Stage 4 — Build Docker image
 
 ```bash
 docker build -t rolldeploy:"${IMAGE_TAG}" .
@@ -132,7 +128,7 @@ docker build -t rolldeploy:"${IMAGE_TAG}" .
 Same Dockerfile validated in Phase 1: `python:3.12-slim`, non-root user,
 Gunicorn on 0.0.0.0:8080, stdlib HEALTHCHECK.
 
-### Stage 6 — Smoke test container
+### Stage 5 — Smoke test container
 
 A temporary container maps host port **18080** (deliberately different from
 the Jenkins UI port 8080 and the application port used on servers) and is
@@ -145,7 +141,7 @@ polled for up to 60 seconds:
 The container is removed in every outcome, including failure, where its logs
 are dumped first. Only a passing smoke test allows a push.
 
-### Stage 7 — Authenticate with Amazon ECR
+### Stage 6 — Authenticate with Amazon ECR
 
 ```bash
 aws ecr get-login-password --region ap-southeast-2 \
@@ -156,7 +152,7 @@ aws ecr get-login-password --region ap-southeast-2 \
 The Jenkins instance IAM role authorizes this call. No permanent AWS
 credentials exist in Jenkins, in files, or in the repository.
 
-### Stage 8 — Push image to ECR
+### Stage 7 — Push image to ECR
 
 ```bash
 docker tag rolldeploy:"$IMAGE_TAG" "$IMAGE"
@@ -166,7 +162,7 @@ docker push "$IMAGE"
 Because the tag embeds build number, commit and timestamp, the immutable
 repository never rejects a push due to tag reuse.
 
-### Stage 9 — Discover ALB target group
+### Stage 8 — Discover ALB target group
 
 ```bash
 aws elbv2 describe-target-groups --names rolldeploy-tg \
@@ -176,23 +172,23 @@ aws elbv2 describe-target-groups --names rolldeploy-tg \
 The resulting `TG_ARN` is exported for the deployment and verification
 scripts. A missing or `None` ARN fails the stage explicitly.
 
-### Stage 10 — Execute deployment
+### Stage 9 — Execute deployment
 
 ```bash
-bash scripts/rolling-deploy.sh
+bash scripts/rolling-deploy.sh deploy
 ```
 
 Detailed in section 4.
 
-### Stage 11 — Verify ALB target health
+### Stage 10 — Verify ALB target health
 
 ```bash
-bash scripts/verify-deployment.sh
+bash scripts/rolling-deploy.sh verify
 ```
 
 Detailed in section 6.
 
-### Stage 12 — Deployment summary
+### Stage 11 — Deployment summary
 
 Prints version, build, commit, image, target group ARN, both server IDs and
 whether a forced failure rehearsal was requested, giving the console log a
@@ -202,196 +198,35 @@ single place to point at for the release record.
 
 - `always`: removes the local `rolldeploy:<tag>` and full ECR reference from
   the Jenkins Docker cache so disks do not fill across builds.
-- `failure`: prints guidance that rollback was attempted in stage 9.
+- `failure`: points to the failing stage and its recovery evidence.
 - `success`: states both targets verified healthy.
 
 ---
 
-## 4. scripts/rolling-deploy.sh — orchestrator
+## 4. Deployment decisions and SSM
 
-### Initial vs rolling detection
+Jenkins runs the two application nodes through Systems Manager. The SSM agents initiate outbound connections. This uses the existing managed-node registration, IAM and command history without opening an application-server SSH port or distributing keys. The ALB accepts HTTP on port 80 and checks `/health` on target port 8080. The application servers are in public subnets for outbound access, with inbound application traffic restricted to the ALB security group.
 
-Before changing anything, the orchestrator asks each application server over
-SSM whether a `rolldeploy` Docker container exists there:
+`rolling-deploy.sh` calls the Python standard-library controller in `rollout.py`. It serializes the remote Bash script and shell-quoted environment values with `json.dumps`. It validates the resulting document before calling AWS. Both `commands` and `executionTimeout` contain lists of strings. A malformed document stops that operation locally.
 
-```
-docker inspect --format "{{.Name}}" rolldeploy >/dev/null 2>&1 && echo RD_PRESENT || echo RD_ABSENT
-```
+The controller requests one instance per command, logs the returned CommandId and polls `get-command-invocation --command-id ... --instance-id ...`. A newly submitted command can temporarily return `InvocationDoesNotExist`. Polling has a deadline, and terminal output includes status details, exit code, stdout and stderr. Each invocation uses a host lock. An unconfirmed mutating invocation stops further action until its outcome can be reconciled.
 
-- **Neither server has the container:** initial deployment path — deploy to
-  both servers sequentially via SSM, register both targets, then wait for
-  both to be healthy.
-- **At least one server has the container:** rolling update path.
+Each probe lists all matching Docker containers, including stopped ones. Only a successful empty lookup with no stranded backup yields `ABSENT`. A present container must serve healthy, consistent metadata and match its local image ID. Unreachable SSM, Docker failures, stopped containers, malformed evidence, mixed presence and differing baseline releases block the rollout.
 
-### Safe SSM payload serialization
+## 5. First release, rolling update and recovery
 
-The orchestrator never builds the remote command through nested shell
-quoting. Instead, a Python helper reads `scripts/deploy-container.sh`,
-assembles the RD_* inputs as plain `KEY=VALUE` lines, and emits a JSON
-document for the `AWS-RunShellScript` parameters. The single remote command
-it produces does the following, in order:
+1. Jenkins probes both nodes and records each active container ID, image, version, build and commit. For a rolling update both targets must be healthy. Each application node logs into ECR with its own role and pulls the immutable candidate before the first drain.
+2. For initial deployment, two confirmed absences authorize starting server 01, verifying it locally, registering it and waiting for ALB health. The same sequence then runs on server 02. Initial failure leaves any healthy first node available and reports the missing rollback baseline.
+3. For subsequent releases the peer must be healthy before deregistration and after draining. The controller waits for both ALB state `unused` and reason `Target.NotRegistered`. It processes one node at a time.
+4. The remote script checks the active container ID against preflight, reads instance ID and AZ with IMDSv2, and checks the candidate image locally. It stops and renames the original container to `rolldeploy-previous-<candidate build number>`. This retains all its Docker configuration, environment and image layers. The candidate runs as `rolldeploy` with `--restart unless-stopped -p 8080:8080`.
+5. Each candidate must return HTTP 200 at `/health` and serve the expected version, build, commit and host identity. Jenkins checks the reported image reference, registers the node and waits for healthy before continuing.
+6. A confirmed failed rollout restores affected nodes one at a time with a healthy peer. A restored container must match the original ID and release record and pass local and ALB health gates. A successful restore still fails the candidate build. Failure to confirm a restore stops further replacements.
 
-1. `mkdir -p /var/lib/rolldeploy`
-2. write the payload script to `/var/lib/rolldeploy/deploy-container.sh`
-   inside a quoted heredoc delimited by `RD_SCRIPT_EOF`, so the payload's
-   own quotes, `$` and backslashes are inert;
-3. write the inputs to `/var/lib/rolldeploy/deploy.env` inside a quoted
-   heredoc delimited by `RD_ENV_EOF`;
-4. `set -a; . /var/lib/rolldeploy/deploy.env; set +a` — sourcing exports
-   each `KEY=VALUE` without any value being re-evaluated by a shell;
-5. `bash /var/lib/rolldeploy/deploy-container.sh`.
+## 6. Final release gate
 
-`json.dumps` produces the parameters document handed to
-`aws ssm send-command`, so no fragile string surgery occurs anywhere on
-the orchestrator side. This is the pattern the requirements call for:
-Python serializes the remote shell script safely into JSON rather than
-using nested shell quoting.
+The deploy stage saves the baseline in a build-specific checkpoint under Jenkins’ temporary workspace. The next stage checks its release identity, verifies the running image and release directly on each node through SSM, then runs `verify-deployment.sh`. That script checks each ALB target and the listener responses from `/health`, `/version` and `/api/info`. Sampling the listener alone cannot establish which image both nodes run.
 
-### SSM command lifecycle
-
-1. `aws ssm send-command --document-name AWS-RunShellScript --targets Key=InstanceIds,Values=<id> --parameters <json> --timeout-seconds 600`
-2. Poll `aws ssm list-command-invocations --command-id ... --instance-id ...`
-   until the invocation exists, then `aws ssm get-command-invocation` for
-   its `Status`.
-3. `Success` proceeds; `Failed`, `Cancelled` or `TimedOut` fails that
-   server's step.
-4. In both outcomes the invocation's `StandardOutputContent` and
-   `StandardErrorContent` are printed into the Jenkins console, so the
-   remote log (including `[rolldeploy][...]` lines) is visible centrally.
-
-### Target group operations
-
-- Health: `aws elbv2 describe-target-health --target-group-arn $TG_ARN --targets Id=<id>,Port=8080`
-- Register: `aws elbv2 register-targets ... Id=<id>,Port=8080`
-- Deregister: `aws elbv2 deregister-targets ... Id=<id>,Port=8080`
-- After deregistration the script waits (up to ~7 minutes, polling every
-  10s) for the target's state to become `unused`, which is how connection
-  draining and full deregistration are awaited before the container swap.
-
-### Rolling update sequence, per server
-
-For `APP_SERVER_1` with peer `APP_SERVER_2`, then the reverse:
-
-1. Confirm the peer target is registered and healthy. If not, abort before
-   deregistering anything: never leave both servers out of the target group.
-2. Deregister the current server, wait for `unused` state (draining done).
-3. Run the deploy payload via SSM (section 5).
-4. Register the target again and wait for state `healthy` (up to ~7
-   minutes, 10s polling).
-5. Record the server in `UPDATED_SERVERS` and proceed to the next server.
-
-### Rollback behavior
-
-- If the deploy payload or the healthy-wait fails on a server, the
-  orchestrator immediately runs the same payload in `restore` mode on that
-  server, registers the target, and waits for healthy. Only a verified
-  healthy restored target counts as rollback success; the script then exits
-  non-zero so Jenkins marks the build failed.
-- `UPDATED_SERVERS` tracks every server already moved to the new release.
-  If the second server fails after the first succeeded, the orchestrator
-  restores the FIRST server's previous release too, one server at a time,
-  each with registration and healthy verification, before failing.
-- If any restore cannot produce a healthy target, the script stops and
-  reports the failure explicitly. It never deregisters the remaining
-  healthy target, and it never prints a success message for an
-  unverified rollback.
-
-### Important guarantee
-
-At every moment of a rolling update, at least one application server is
-registered and healthy in the target group. Deregistration of the second
-server happens only after the first is confirmed healthy on the new image.
-
----
-
-## 5. scripts/deploy-container.sh — remote payload
-
-Executed on each application server by SSM. Two modes:
-
-- `RD_MODE=deploy`: deploy the new release.
-- `RD_MODE=restore`: redeploy the stored previous release.
-
-### State files
-
-`/var/lib/rolldeploy/previous.image`, `previous.env`, `current.image`,
-`current.env`. The previous release's image reference and deployment
-environment (APP_VERSION, BUILD_NUMBER, GIT_COMMIT, INSTANCE_ID,
-AVAILABILITY_ZONE) are captured before any change, which is what makes
-container-level rollback deterministic.
-
-### Host metadata via IMDSv2
-
-The payload fetches the real instance ID and availability zone from the
-host itself, using token-based IMDSv2 calls:
-
-```
-PUT http://169.254.169.254/latest/api/token   (token, TTL 60s)
-GET .../latest/meta-data/instance-id
-GET .../latest/meta-data/placement/availability-zone
-```
-
-These values are supplied to the container as INSTANCE_ID and
-AVAILABILITY_ZONE, so the dashboard shows genuine host metadata even though
-the Flask application itself still makes no AWS calls.
-
-### Deploy sequence
-
-1. Snapshot previous release (image + env) to state files.
-2. ECR login with the instance role (`aws ecr get-login-password`).
-3. `docker pull` the new image BEFORE stopping anything, so a pull failure
-   leaves the running release untouched.
-4. `docker rm -f rolldeploy` (only after the pull succeeded).
-5. `docker run -d --name rolldeploy --restart unless-stopped -p 8080:8080`
-   with `APP_VERSION`, `BUILD_NUMBER`, `GIT_COMMIT`, `INSTANCE_ID`,
-   `AVAILABILITY_ZONE` and the controlled `FORCE_UNHEALTHY` value.
-6. Write `current.*` state files.
-7. Local verification (skipped only for the forced-failure rehearsal):
-   - `curl /health` until it answers (60s window), requiring
-     `"status":"healthy"`;
-   - `curl /version` containing the expected `APP_VERSION`;
-   - `curl /version` containing the expected `BUILD_NUMBER`.
-8. If anything in the deploy path fails (except the deliberately forced
-   container), the payload restores the previous release itself and exits
-   non-zero, so even a network drop between orchestrator and server leaves
-   a healthy previous container running.
-
-### FORCE_UNHEALTHY handling
-
-`RD_FORCE_UNHEALTHY` is `true` only when the pipeline parameter was
-checked. In that case the local health gate for the NEW container is
-skipped and the forced-unhealthy container is left running so the ALB
-health check fails downstream; every restore path runs with `false`, so the
-rollback container is always healthy.
-
----
-
-## 6. scripts/verify-deployment.sh — final gate
-
-Runs only after rolling-deploy.sh succeeds, and is deliberately
-independent of the deployment script's own bookkeeping:
-
-1. Both targets (`i-0a698f630ce3139dd`, `i-0149340162642eb33`) must report
-   `healthy` in `rolldeploy-tg` via `describe-target-health`, each with its
-   own wait loop.
-2. Resolve the ALB DNS name:
-
-   ```
-   aws elbv2 describe-load-balancers --names rolldeploy-alb \
-       --query 'LoadBalancers[0].DNSName' --output text
-   ```
-
-3. Through `http://<dns>:80`:
-   - `/health` must return `"status": "healthy"` (parsed with `python3`);
-   - `/version` must report exactly the release `APP_VERSION` and Jenkins
-     `BUILD_NUMBER`, proving the new release (not a stale target) is
-     serving;
-   - `/api/info` must report RollDeploy, Rolling Deployment and Amazon Web
-     Services metadata.
-
-Any mismatch fails the pipeline, even though rolling-deploy.sh already
-succeeded — the release must be provably live end to end.
-
----
+A final verification failure enters the same recovery path. After all mandatory checks pass, the controller removes only the matching stopped backup containers. Cleanup warnings identify retained backups. The Jenkins post-action removes build image references only from the Jenkins host.
 
 ## 7. Jenkins job configuration
 
@@ -403,7 +238,7 @@ succeeded — the release must be provably live end to end.
    - Discard old builds: keep 20 (matches `buildDiscarder`).
    - Do not allow concurrent builds (the Jenkinsfile also enforces this
      with `disableConcurrentBuilds()`).
-   - Build triggers: poll SCM (`H/5 * * * *`) or a GitHub/Jenkins webhook.
+   - Build triggers: manual for this project.
    - Pipeline → Definition: **Pipeline script from SCM**:
      - SCM: Git
      - Repository URL: this repository's remote (the exam environment's
@@ -422,99 +257,31 @@ credentials are configured anywhere in Jenkins.
 
 ---
 
-## 8. Demonstrating the project
+## 8. Manual demonstration
 
-### 8.1 Initial deployment of version 1.0.0
+1. Review and push the deployment changes on `main`. Open the existing **RollDeploy-CICD** job, select **Build with Parameters**, leave **FORCE_DEPLOYMENT_FAILURE** unchecked and click **Build**. Keep `VERSION` at `1.0.0` for the first run.
+2. In Console Output, confirm the checked-out commit and unique ECR image tag. Look for two successful SSM probes and `Initial deployment: both probes confirmed ABSENT`. Each node must report the intended release and a healthy ALB target before the next node starts.
+3. Check **Verify ALB target health** for both instance IDs, healthy listener JSON and matching build/commit. The summary and green build follow these gates. Open the dashboard and compare its build with Jenkins.
+4. After that success, a separately committed version change can demonstrate the rolling path. To measure availability, sample the ALB continuously from a client before, during and after that run. Retain timestamps, status codes, timeouts and release IDs. Target-health snapshots alone cannot establish uninterrupted availability.
+5. After establishing a stable release, check **FORCE_DEPLOYMENT_FAILURE** on a later build. CI smoke still runs healthy. The candidate serves HTTP 503 on its host, the local gate fails, and rollback restores the original container before ALB registration. Verify the old image/build, both target states and the failed Jenkins result. Reset the parameter for subsequent builds.
 
-1. `VERSION` contains `1.0.0` (it already does).
-2. Commit and push the repository (including `VERSION`, `Jenkinsfile`,
-   `scripts/`, `docs/`, `.gitattributes`).
-3. Trigger the Jenkins job. Watch the stages in order; the pytest stage
-   shows 14 passing tests; the smoke test shows healthy/version/build
-   checks on port 18080; the push stage shows the unique immutable tag.
-4. In "Execute deployment", the log shows the initial deployment path
-   (both servers receive the container), followed by register/wait loops.
-5. "Verify ALB target health" prints both targets healthy and the ALB
-   payloads. The summary stage prints the release record.
-6. Open the ALB DNS name from the verification log in a browser to see
-   the dashboard serving version 1.0.0 with both servers' metadata.
+## 9. Troubleshooting and limitations
 
-### 8.2 Rolling update to version 2.0.0
+| Console evidence | Operator action |
+|---|---|
+| AccessDenied, InvalidInstanceId, undeliverable or timed out | Use the logged instance and CommandId in Systems Manager Run Command history. Check managed-node online status, region, node egress and instance profiles. Jenkins needs SendCommand on the document and nodes, GetCommandInvocation, ECR publish and ALB describe/register/deregister. Nodes need SSM connectivity and ECR login/pull permissions. |
+| Probe failed, mixed presence, mismatched baseline or stranded backup | Inspect both hosts through SSM with `docker ps -a --no-trunc`, inspect the named containers and compare each ALB target state. Reconcile to two known healthy containers on the same release, or explicitly establish a clean initial state before retrying. |
+| Local health or version check failed | Check the remote stderr, `docker logs rolldeploy`, local `/health`, `/version` and `/api/info`. Verify port 8080, disk space, IMDSv2 access and the build's failure parameter. |
+| Target remains draining or unhealthy | Inspect ALB target health reason codes, listener target group, enabled AZs, security groups, port and health-check path. Keep the serving peer registered. |
+| Rollback stopped or Jenkins was interrupted | Inspect SSM command status first. Compare the active and backup IDs with the build log/checkpoint. Keep the healthy peer serving. Restore the recorded original container on the affected, drained host, verify its local endpoints, register it and wait for healthy before recovering its peer. Avoid pruning stopped containers or images during recovery. |
+| Smoke test passes but listener returns the wrong release | Compare both direct SSM release records with the sampled listener JSON. Check DNS and listener forwarding. A healthy target can still serve a stale build. |
 
-1. Edit `VERSION` from `1.0.0` to `2.0.0`. Commit and push. Nothing else
-   changes.
-2. Trigger the pipeline again. This time the detection step sees existing
-   containers, so the rolling path runs:
-   - peer health confirmation, deregister server 1, drain, deploy, verify,
-     re-register, wait healthy;
-   - the same for server 2.
-3. During the run, refreshing the ALB URL in a browser keeps answering
-   without errors, and `/version` through the ALB transitions from 1.0.0
-   to 2.0.0 as targets flip.
-4. The final verification stage proves both targets healthy on 2.0.0 with
-   the new build number.
+Run `python -m pytest -v` locally for application and mocked rollout tests. Mocked CLI results do not establish live IAM permissions, SSM delivery, ECR access, IMDS settings or ALB transitions. App hosts require Bash, Python 3, Docker, AWS CLI, curl and util-linux flock. Check the underlying resources during the manual Jenkins run. The existing two-node topology has one serving peer during each drain. Independent host failure or operator interruption can require manual recovery.
 
-### 8.3 Demonstrating automatic rollback
+### Existing non-blocking warnings
 
-1. Run the pipeline with **FORCE_DEPLOYMENT_FAILURE** checked (build after
-   the successful 2.0.0 deployment).
-2. Server 1 is deregistered; the forced container starts with
-   `FORCE_UNHEALTHY=true`, so its local gate is skipped and after
-   re-registration the ALB health check fails.
-3. The orchestrator marks the step failed, immediately runs the restore
-   payload on server 1, registers the target and waits for healthy — the
-   console shows the previous image and its version/build being restored
-   and verified.
-4. The build ends FAILED with clear messages; no success claim is made.
-   Throughout, server 2 (the remaining healthy target) is never
-   deregistered.
-5. Uncheck the parameter and rerun to return to a normal successful
-   deployment.
-
----
-
-## 9. Validation performed locally
-
-The following was executed on the development machine without contacting
-AWS:
-
-- Phase 1 pytest suite re-run after all Phase 2 edits: all tests still pass
-  (14/14, ~0.7s).
-- Shell syntax validation with `bash -n` for all three scripts
-  (`rolling-deploy.sh`, `deploy-container.sh`, `verify-deployment.sh`):
-  no syntax errors.
-- The SSM payload builder embedded in rolling-deploy.sh was exercised
-  end-to-end inside a Linux `python:3.12-slim` container: the produced
-  JSON document parsed, the heredoc framing (`RD_SCRIPT_EOF` /
-  `RD_ENV_EOF`) held, the transported payload file passed `bash -n` and
-  was byte-identical (after the intentional state-dir path substitution
-  used by the validator) to the repository original, and sourcing the
-  transported env file exported every RD_* variable verbatim.
-- During that validation a real defect was found and fixed in
-  rolling-deploy.sh: the builder now strips trailing newlines from the
-  payload before heredoc transport, so the payload lands on the servers
-  byte-exact rather than with an extra blank line appended.
-- File endings were checked/normalized to LF for `*.sh`, `Jenkinsfile`,
-  `VERSION` and `Dockerfile` via `.gitattributes` plus explicit
-  normalization, since Linux SSM execution cannot tolerate CRLF.
-
-## 10. Limitations and unverified behavior
-
-- No live AWS deployment was executed from this machine, by design. The
-  pipeline's AWS-facing behavior (SSM dispatch, ELB register/deregister,
-  ECR push, ALB responses) is validated only by construction and syntax
-  review; it must be exercised on the real Jenkins host during the exam.
-- Target state waits poll every 10 seconds for up to ~7 minutes. Extremely
-  slow ALB health transitions would surface as timeouts; the durations
-  were chosen generously for a two-target demo environment.
-- The rollback of a SECOND-server failure restores the first server's
-  previous release via its stored `/var/lib/rolldeploy/previous.*` state;
-  this works when at least one prior release exists (any deployment after
-  the initial one). During the very first rollout there is no previous
-  release to restore, and the scripts report this explicitly.
-- The pipeline pushes one unique image tag per build and never deletes
-  ECR images; over an exam session this accumulates images in the
-  repository (harmless for a demonstration).
-- `verify-deployment.sh` assumes the ALB listens on HTTP port 80 with a
-  listener forwarding to `rolldeploy-tg`; if the listener uses a different
-  port, adjust `BASE_URL` accordingly.
+- **Legacy Docker builder**. Evaluate BuildKit/buildx on the Jenkins host separately and validate the image and build cache before switching.
+- **Docker credential-file warning**. Jenkins’ existing Docker login uses its role-issued ECR token. Restrict access to the Jenkins user’s Docker config and consider an ECR credential helper. Remote pulls use a temporary Docker config directory.
+- **Jenkins Git tool warning**. Configure the installed Git binary under Manage Jenkins → Tools during maintenance. Check the commit printed by checkout.
+- **Temporary filesystem threshold workaround**. Monitor actual free space and inodes in the Jenkins workspace and temporary filesystem. Size storage and restore appropriate monitoring thresholds before production.
+- **Production follow-up**. Evaluate HTTPS on the ALB, storage retention for immutable images, and durable release audit records. The existing HTTP listener and public-subnet outbound design remain the demonstration architecture.

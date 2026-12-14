@@ -4,8 +4,10 @@ A production-oriented DevOps demonstration project. Phase 1 delivers the
 stateless Flask application, its Docker container image and an automated
 pytest suite that all run locally with no cloud access.
 
-Later phases (out of scope here) will add Jenkins pipeline definitions and
-AWS rolling-deployment scripts.
+Jenkins builds an immutable ECR image and deploys it to two EC2 application
+servers using Systems Manager. The deployment runbook covers the existing
+infrastructure, initial deployment, rolling updates, rollback and troubleshooting.
+[Jenkins and AWS deployment runbook](docs/phase-2-jenkins.md)
 
 ---
 
@@ -18,7 +20,7 @@ Show, end to end and reproducibly, how a modern DevOps release flow looks:
 2. The service is packaged into a slim, non-root Docker image with an
    in-image health check.
 3. Automated pytest tests gate every change before container build.
-4. Future phases will drive rolling deployments across Amazon EC2
+4. Jenkins drives rolling deployments across Amazon EC2
    instances from Jenkins, using the endpoints built here as the
    success/failure signal for promotion and automatic rollback.
 
@@ -71,7 +73,8 @@ jenkins-aws-rolling-deployment/
 │       └── style.css        Dashboard styling
 ├── tests/
 │   └── test_app.py          pytest suite for every endpoint
-├── scripts/                 Placeholder for later deployment scripts
+├── Jenkinsfile              Manual CI/CD pipeline
+├── scripts/                 SSM deployment, rollback and ALB verification
 ├── infrastructure/iam/      Placeholder for later IAM policy files
 ├── docs/
 │   └── phase-1-application.md
@@ -276,9 +279,8 @@ Check network access to PyPI from the Docker daemon; the base image is
 
 ---
 
-## Roadmap beyond Phase 1
+## Deployment tests
 
-- Phase 2: Jenkinsfile with build, test, image build/push stages.
-- Phase 3: IAM policies and EC2 launch configuration.
-- Phase 4: rolling deployment scripts that query `/health` between batches
-  and roll back automatically when `FORCE_UNHEALTHY`-style failures appear.
+Run `python -m pytest -v tests/test_rollout.py` to exercise the controller
+with mocked AWS CLI responses, the SSM payload, host commands and release
+checks. The Jenkins pytest stage runs both the rollout and application suites.

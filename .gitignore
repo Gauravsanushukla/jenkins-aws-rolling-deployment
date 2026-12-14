@@ -12,3 +12,9 @@ venv/
 # OS
 .DS_Store
 Thumbs.db
+
+# .venv/
+# .pytest_cache/
+.pytest-temp/
+# __pycache__/
+*.pyc

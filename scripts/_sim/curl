@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Simulation stub for curl: serves RollDeploy endpoint payloads for the
+# verify-deployment.sh checks. App version/build come from the environment
+# exactly as the real application would report them.
+set -u
+
+url="$1"
+path="${url#*:80}"
+path="${path#http://*}"
+path="/${url##*/}"
+
+case "$path" in
+  /health)
+    printf '{"app_name":"RollDeploy","status":"healthy","version":"%s"}\n' "${APP_VERSION:-1.0.0}"
+    ;;
+  /version)
+    printf '{"app_name":"RollDeploy","version":"%s","build_number":"%s","git_commit":"%s"}\n' \
+        "${APP_VERSION:-1.0.0}" "${BUILD_NUMBER:-1}" "${GIT_COMMIT:-local}"
+    ;;
+  /api/info)
+    printf '{"app_name":"RollDeploy","app_version":"%s","health_status":"healthy","hostname":"sim-host","instance_id":"%s","availability_zone":"ap-southeast-2b","build_number":"%s","git_commit":"%s","deployment_strategy":"Rolling Deployment","cloud_provider":"Amazon Web Services","container_runtime":"Docker","cicd_engine":"Jenkins"}\n' \
+        "${APP_VERSION:-1.0.0}" "${INSTANCE_ID:-i-sim}" "${BUILD_NUMBER:-1}" "${GIT_COMMIT:-local}"
+    ;;
+  *)
+    exit 1 ;;
+esac

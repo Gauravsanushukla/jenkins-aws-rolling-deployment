@@ -8,9 +8,11 @@ pipeline {
     options {
         // One deployment pipeline run at a time; a second trigger waits in queue.
         disableConcurrentBuilds()
+        skipDefaultCheckout(true)
         timestamps()
         buildDiscarder(logRotator(numToKeepStr: '20'))
-        timeout(time: 45, unit: 'MINUTES')
+        // Allow two drains and a reverse rollout on a late failure.
+        timeout(time: 120, unit: 'MINUTES')
     }
 
     parameters {
@@ -52,7 +54,7 @@ pipeline {
                 script {
                     // Defensive normalization: guarantee LF endings for Linux execution
                     // even if the repository was ever touched by a Windows editor.
-                    sh '''sed -i 's/\\r$//' Jenkinsfile VERSION scripts/*.sh 2>/dev/null || true'''
+                    sh '''sed -i 's/\\r$//' Jenkinsfile VERSION scripts/*.sh'''
                 }
             }
         }
@@ -72,6 +74,7 @@ pipeline {
                     // Unique tag for the immutable ECR repository: version-build-commit-timestamp.
                     env.IMAGE_TAG = "${env.APP_VERSION}-b${env.BUILD_NUMBER}-${env.GIT_COMMIT}-${stamp}"
                     env.IMAGE = "${env.ECR_URI}:${env.IMAGE_TAG}"
+                    env.RD_CHECKPOINT = "${pwd(tmp: true)}/rolldeploy-${env.BUILD_NUMBER}.json"
                     env.DEPLOY_FORCE_FAILURE = params.FORCE_DEPLOYMENT_FAILURE ? 'true' : 'false'
                 }
                 echo """
@@ -116,6 +119,7 @@ pipeline {
                 sh '''
                     set -e
                     docker rm -f rolldeploy-smoke >/dev/null 2>&1 || true
+                    trap 'docker rm -f rolldeploy-smoke >/dev/null 2>&1 || true' EXIT
                     docker run -d --name rolldeploy-smoke \
                         -p ${SMOKE_PORT}:8080 \
                         -e APP_VERSION=${APP_VERSION} \
@@ -124,19 +128,20 @@ pipeline {
                         rolldeploy:${IMAGE_TAG} >/dev/null
                     ok=0
                     for i in $(seq 1 30); do
-                        if curl -sf http://127.0.0.1:${SMOKE_PORT}/health >/dev/null 2>&1; then ok=1; break; fi
+                        if curl -sf --max-time 3 http://127.0.0.1:${SMOKE_PORT}/health >/dev/null 2>&1; then ok=1; break; fi
                         sleep 2
                     done
                     if [ "$ok" -ne 1 ]; then
                         docker logs rolldeploy-smoke || true
-                        docker rm -f rolldeploy-smoke || true
                         echo "FATAL: smoke container never became healthy" >&2
                         exit 1
                     fi
-                    curl -sf http://127.0.0.1:${SMOKE_PORT}/health | grep -F '"status":"healthy"'
-                    curl -sf http://127.0.0.1:${SMOKE_PORT}/version | grep -F "\"${APP_VERSION}\""
-                    curl -sf http://127.0.0.1:${SMOKE_PORT}/version | grep -F "\"${BUILD_NUMBER}\""
-                    docker rm -f rolldeploy-smoke >/dev/null
+                    curl -fsS --max-time 5 "http://127.0.0.1:${SMOKE_PORT}/health" | grep -F '"status":"healthy"'
+                    curl -fsS --max-time 5 "http://127.0.0.1:${SMOKE_PORT}/version" | python3 -c '
+import json, os, sys
+v = json.load(sys.stdin)
+sys.exit(0 if all(v[k] == os.environ[e] for k, e in
+    [("version", "APP_VERSION"), ("build_number", "BUILD_NUMBER"), ("git_commit", "GIT_COMMIT")]) else 1)'
                 '''
             }
         }
@@ -144,8 +149,8 @@ pipeline {
         stage('Authenticate with Amazon ECR') {
             steps {
                 // Instance IAM role of the Jenkins EC2 server provides the credentials.
-                sh '''
-                    set -e
+                sh '''#!/usr/bin/env bash
+                    set -Eeuo pipefail
                     aws ecr get-login-password --region "$AWS_REGION" \
                         | docker login --username AWS --password-stdin "$ECR_REGISTRY"
                 '''
@@ -184,7 +189,7 @@ pipeline {
                 // performs the SSM remote work and automatic rollback on failure.
                 sh '''
                     set -e
-                    bash scripts/rolling-deploy.sh
+                    bash scripts/rolling-deploy.sh deploy
                 '''
             }
         }
@@ -193,7 +198,7 @@ pipeline {
             steps {
                 sh '''
                     set -e
-                    bash scripts/verify-deployment.sh
+                    bash scripts/rolling-deploy.sh verify
                 '''
             }
         }
@@ -221,7 +226,7 @@ pipeline {
             sh 'docker rmi rolldeploy:"${IMAGE_TAG}" "${IMAGE}" >/dev/null 2>&1 || true'
         }
         failure {
-            echo 'Pipeline FAILED. rolling-deploy.sh attempts automatic rollback to the previous release; inspect the "Execute deployment" stage log for per-server outcomes.'
+            echo 'Pipeline FAILED. Check the first failing stage. Deployment and verification logs include instance IDs, SSM outcomes and any rollback results.'
         }
         success {
             echo 'Pipeline SUCCESS: both ALB targets verified healthy on the new release.'

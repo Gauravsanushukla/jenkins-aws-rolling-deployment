@@ -19,7 +19,7 @@
 #   AWS_REGION, TG_ARN, ALB_NAME, APP_VERSION, BUILD_NUMBER,
 #   APP_SERVER_1, APP_SERVER_2
 
-set -euo pipefail
+set -Eeuo pipefail
 
 AWS_REGION="${AWS_REGION:?AWS_REGION is required}"
 export AWS_REGION
@@ -30,6 +30,7 @@ TG_ARN="${TG_ARN:?TG_ARN is required}"
 ALB_NAME="${ALB_NAME:?ALB_NAME is required}"
 APP_VERSION="${APP_VERSION:?APP_VERSION is required}"
 BUILD_NUMBER="${BUILD_NUMBER:?BUILD_NUMBER is required}"
+GIT_COMMIT="${GIT_COMMIT:?GIT_COMMIT is required}"
 APP_SERVER_1="${APP_SERVER_1:?APP_SERVER_1 is required}"
 APP_SERVER_2="${APP_SERVER_2:?APP_SERVER_2 is required}"
 
@@ -45,25 +46,35 @@ require_tool curl
 require_tool python3
 
 target_health() {
-    aws elbv2 describe-target-health \
+    local out
+    if ! out="$(aws elbv2 describe-target-health \
         --target-group-arn "$TG_ARN" \
         --targets "Id=$1,Port=8080" \
         --query 'TargetHealthDescriptions[0].TargetHealth.State' \
         --output text \
-        --region "$AWS_REGION"
+        --region "$AWS_REGION")"; then
+        printf 'ERROR\n'
+        return 0
+    fi
+    out="${out##*$'\n'}"
+    printf '%s\n' "$out"
 }
 
 wait_target_healthy() {
-    local instance="$1" state='' i
+    # AWS CLI errors are retried; only a stable non-healthy state fails.
+    local instance="$1" state='' i last_error=''
     for i in $(seq 1 40); do
         state="$(target_health "$instance")"
         if [ "$state" = 'healthy' ]; then
             log "target ${instance} reports healthy"
             return 0
         fi
+        if [ "$state" != 'ERROR' ] && [ -n "$state" ]; then
+            last_error="$state"
+        fi
         sleep 10
     done
-    die "target ${instance} did not become healthy (last state ${state:-unknown})"
+    die "target ${instance} did not become healthy (last observed state ${last_error:-unknown})"
 }
 
 alb_dns() {
@@ -74,21 +85,32 @@ alb_dns() {
         --region "$AWS_REGION"
 }
 
-# assert_json <python-expression over payload in variable `p`> <body> <label>
-assert_json() {
-    local expr="$1" body="$2" label="$3"
-    if ! PY_EXPR="$expr" BODY="$body" python3 - <<'PY'
+check_endpoint() {
+    local path="$1" body
+    body=$(curl -fsS --max-time 8 "${BASE_URL}/${path}") || die "ALB /${path} request failed"
+    log "ALB /${path} payload: ${body}"
+    BODY="$body" python3 - "$path" <<'PY'
 import json
 import os
 import sys
 
-payload = json.loads(os.environ['BODY'])
-result = eval(os.environ['PY_EXPR'], {'p': payload})
-sys.exit(0 if result else 1)
+env = os.environ
+expected = {"app_name": "RollDeploy"}
+path = sys.argv[1]
+if path == "health":
+    expected.update(status="healthy", version=env["APP_VERSION"])
+elif path == "version":
+    expected.update(version=env["APP_VERSION"], build_number=env["BUILD_NUMBER"], git_commit=env["GIT_COMMIT"])
+elif path == "api/info":
+    expected.update(app_version=env["APP_VERSION"], build_number=env["BUILD_NUMBER"],
+                    git_commit=env["GIT_COMMIT"], health_status="healthy",
+                    deployment_strategy="Rolling Deployment", cloud_provider="Amazon Web Services")
+p = json.loads(env["BODY"])
+if not isinstance(p, dict) or not expected.items() <= p.items():
+    sys.exit(f"ALB /{path} did not match expected fields {expected}")
+if path == "api/info" and p.get("instance_id") not in (env["APP_SERVER_1"], env["APP_SERVER_2"]):
+    sys.exit("ALB /api/info returned an unexpected instance ID")
 PY
-    then
-        die "ALB response failed check: ${label}; body: ${body}"
-    fi
 }
 
 main() {
@@ -103,23 +125,9 @@ main() {
 
     BASE_URL="http://${DNS}:80"
 
-    log 'checking ALB health endpoint'
-    body="$(curl -sf "${BASE_URL}/health")" || die 'ALB /health request failed'
-    log "ALB /health payload: ${body}"
-    assert_json 'p.get("status") == "healthy" and p.get("app_name") == "RollDeploy"' \
-        "$body" '/health reports healthy RollDeploy'
-
-    log 'checking deployed version through the ALB'
-    body="$(curl -sf "${BASE_URL}/version")" || die 'ALB /version request failed'
-    log "ALB /version payload: ${body}"
-    assert_json "p.get('version') == '${APP_VERSION}' and p.get('build_number') == '${BUILD_NUMBER}'" \
-        "$body" "/version reports version ${APP_VERSION} and build ${BUILD_NUMBER}"
-
-    log 'checking application metadata through the ALB'
-    body="$(curl -sf "${BASE_URL}/api/info")" || die 'ALB /api/info request failed'
-    log "ALB /api/info payload: ${body}"
-    assert_json "p.get('app_name') == 'RollDeploy' and p.get('deployment_strategy') == 'Rolling Deployment' and p.get('cloud_provider') == 'Amazon Web Services'" \
-        "$body" '/api/info reports RollDeploy rolling-deployment metadata'
+    check_endpoint health
+    check_endpoint version
+    check_endpoint api/info
 
     log 'VERIFICATION PASSED: both targets healthy and serving the new release through the ALB'
 }
